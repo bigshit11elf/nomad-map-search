@@ -1,6 +1,8 @@
 """
 Extracts named features from PMTiles vector tiles into a SQLite FTS5 database.
 Supports per-file indexing, progress tracking, and incremental updates.
+
+Modified in this fork, see "Changes in this fork" in README.md.
 """
 
 import gzip
@@ -28,6 +30,14 @@ def read_header(f):
         "leaf_dirs_length": fields[6],
         "tile_data_offset": fields[7],
     }
+
+
+def read_bounds(f):
+    """(west, south, east, north) in degrees from the header."""
+    raw = f.read(127)
+    if raw[:7] != b"PMTiles":
+        raise ValueError("Not a PMTiles file")
+    return tuple(v / 1e7 for v in struct.unpack_from("<iiii", raw, 102))
 
 
 def decode_varint(data, pos):
@@ -103,6 +113,23 @@ def tile_id_to_zxy(tile_id):
         pos >>= 2
         s <<= 1
     return z, x, y
+
+
+def zxy_to_tile_id(z, x, y):
+    """Inverse of tile_id_to_zxy."""
+    tile_id = ((1 << 2 * z) - 1) // 3
+    n = 1 << z
+    s = n >> 1
+    while s:
+        rx = 1 if x & s else 0
+        ry = 1 if y & s else 0
+        tile_id += s * s * ((3 * rx) ^ ry)
+        if ry == 0:
+            if rx:
+                x, y = n - 1 - x, n - 1 - y
+            x, y = y, x
+        s >>= 1
+    return tile_id
 
 
 def tile_center_latlng(z, x, y):
@@ -366,6 +393,76 @@ def rebuild_fts(conn):
     conn.execute("""
         INSERT INTO features_fts(rowid, name, layer, kind)
         SELECT id, name, layer, kind FROM features
+    """)
+    conn.commit()
+
+
+def fts_is_complete(conn):
+    """False if the full-text index is missing or lacks the newest features."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'features_fts'").fetchone():
+        return conn.execute("SELECT 1 FROM features LIMIT 1").fetchone() is None
+    newest = conn.execute("SELECT MAX(id) FROM features").fetchone()[0] or 0
+    indexed = conn.execute("SELECT MAX(id) FROM features_fts_docsize").fetchone()[0] or 0
+    return indexed >= newest
+
+
+# ── Search indexes ─────────────────────────────────────────────────────────
+# Derived from `features`, so they can be added to an existing database without
+# reading the PMTiles files again.
+
+def has_search_indexes(conn):
+    """True if the place and ranking indexes exist and cover all features."""
+    found = conn.execute("""
+        SELECT COUNT(*) FROM sqlite_master
+        WHERE name IN ('idx_features_geo', 'idx_places_geo', 'feature_rank')
+    """).fetchone()[0]
+    if found < 3:
+        return False
+    newest = conn.execute("SELECT MAX(id) FROM features").fetchone()[0] or 0
+    ranked = conn.execute("SELECT MAX(id) FROM feature_rank").fetchone()[0] or 0
+    return ranked >= newest
+
+
+def drop_search_indexes(conn):
+    """Drop them before bulk changes; rebuilding is faster than updating."""
+    conn.execute("DROP INDEX IF EXISTS idx_features_geo")
+    conn.execute("DROP INDEX IF EXISTS idx_places_geo")
+    conn.execute("DROP TABLE IF EXISTS feature_rank")
+    conn.commit()
+
+
+def build_search_indexes(conn, progress_callback=None):
+    """Create whatever is missing. Safe to interrupt and run again."""
+    if has_search_indexes(conn):
+        return
+    conn.execute("PRAGMA cache_size=-65536")
+
+    if progress_callback:
+        progress_callback(96, "Building place index...")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_features_geo ON features(layer, lat, lng)")
+    # Towns and villages only: field names, farms and hamlets are also tagged
+    # "locality", but do not appear before zoom 13.
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_places_geo ON features(lat, lng, population, name)
+        WHERE layer = 'places' AND kind = 'locality' AND min_zoom < 13
+    """)
+    conn.commit()
+
+    if progress_callback:
+        progress_callback(98, "Building ranking...")
+    # sort_key = layer, then population descending, then min_zoom ascending
+    # (features without min_zoom first, as SQLite sorts NULL).
+    conn.execute("BEGIN")
+    conn.execute("DROP TABLE IF EXISTS feature_rank")
+    conn.execute("CREATE TABLE feature_rank (id INTEGER PRIMARY KEY, sort_key INTEGER NOT NULL)")
+    conn.execute("""
+        INSERT INTO feature_rank (id, sort_key)
+        SELECT id,
+            CASE layer WHEN 'places' THEN 0 WHEN 'roads' THEN 1
+                WHEN 'pois' THEN 2 WHEN 'water' THEN 3 ELSE 4 END * 1000000000000
+            + (9999999999 - MIN(MAX(COALESCE(population, 0), 0), 9999999999)) * 100
+            + MIN(MAX(COALESCE(min_zoom + 1, 0), 0), 99)
+        FROM features ORDER BY id
     """)
     conn.commit()
 

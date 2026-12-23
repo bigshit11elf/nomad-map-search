@@ -5,7 +5,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY indexer.py server.py ./
+COPY boundaries.py indexer.py search.py server.py ./
 COPY static/ ./static/
 
 ENV PYTHONUNBUFFERED=1
